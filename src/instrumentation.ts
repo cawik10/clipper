@@ -14,6 +14,29 @@
  */
 export async function register() {
   if (process.env.NEXT_RUNTIME === "nodejs") {
+    // 🧹 Bersihkan job yang terputus akibat server restart/crash agar tidak
+    // menahan antrean worker baru (hasActiveClipJob).
+    try {
+      const { db } = await import("@/db");
+      const { clipJobs } = await import("@/db/schema");
+      const { notInArray } = await import("drizzle-orm");
+
+      const cleaned = await db
+        .update(clipJobs)
+        .set({
+          status: "error",
+          errorMessage: "Server restart sebelum proses klip selesai",
+        })
+        .where(notInArray(clipJobs.status, ["done", "error", "skipped"]))
+        .returning({ jobId: clipJobs.jobId });
+
+      if (cleaned.length > 0) {
+        console.log(`[bootstrap] Membersihkan ${cleaned.length} job menggantung akibat restart server.`);
+      }
+    } catch (err) {
+      console.error("[bootstrap] Gagal membersihkan job menggantung saat boot:", err);
+    }
+
     const { startChannelMonitorWorker } = await import("@/lib/channel-monitor-worker");
     startChannelMonitorWorker();
 
