@@ -1,34 +1,11 @@
-/**
- * 📡 AUTO-MONITOR CHANNEL/PLAYLIST — BACKGROUND WORKER (BARU!)
- * =====================================================================
- * Di sinilah "keajaiban" fitur ini terjadi: dipanggil berkala (lihat
- * `startChannelMonitorWorker()`, dijalankan sekali saat server boot oleh
- * src/instrumentation.ts) untuk mengecek channel/playlist yang terdaftar,
- * menemukan video baru, lalu OTOMATIS menjalankan pipeline AutoClip penuh
- * (download → transkripsi → analisis AI → potong klip → upload YouTube)
- * dan mengirim hasilnya ke Telegram user — TANPA user perlu mengirim link
- * video secara manual sama sekali.
- *
- * Sebagai jaring pengaman tambahan (misal container baru restart dan
- * worker belum lama berjalan, atau mau dipicu manual), endpoint
- * `GET /api/monitor/run` (lihat src/app/api/monitor/run/route.ts) bisa
- * dipanggil kapan saja oleh Railway Cron / external pinger untuk memaksa
- * satu siklus pengecekan — aman dipanggil bersamaan berkat `claimDueMonitors()`
- * yang atomic (lihat src/lib/channel-monitor.ts).
- *
- * File ini TIDAK mengubah job-processor.ts / telegram-bot.ts yang sudah
- * ada — hanya memakai fungsi yang sudah diekspor dari sana, sama seperti
- * pola src/app/api/scheduler/run/route.ts.
- */
-
 import fs from "fs";
 import { InputFile } from "grammy";
 import { bot } from "@/lib/telegram-bot";
 import { processJob } from "@/lib/job-processor";
-import { checkUserAccess } from "@/lib/admin-store"; // 🛠️ Admin Panel: ban & kuota (BARU!)
-import { checkAiBudget, budgetBlockedMessage } from "@/lib/cost-tracker"; // 💰 Cost Tracker (BARU!)
+import { checkUserAccess } from "@/lib/admin-store";
+import { checkAiBudget, budgetBlockedMessage } from "@/lib/cost-tracker";
 import { db } from "@/db";
-import { clipJobs, ClipResult } from "@/db/schema";
+import { clipJobs, ClipResult, MonitoredChannelRow } from "@/db/schema";
 import { eq } from "drizzle-orm";
 import { v4 as uuidv4 } from "uuid";
 import { TelegramProgressTracker } from "@/lib/telegram-progress-tracker";
@@ -42,10 +19,9 @@ import {
   incrementMonitorProcessedCount,
   type VideoItem,
 } from "@/lib/channel-monitor";
-import { MonitoredChannelRow } from "@/db/schema";
-import { isSourceGuardBlockedError } from "@/lib/source-guard"; // 🛡️ Source Guard (BARU!)
+import { isSourceGuardBlockedError } from "@/lib/source-guard";
 import { getChannelMonitorPollIntervalMs, isChannelMonitorEnabled } from "@/lib/channel-monitor-config";
-import { getBlacklistEnforce } from "@/lib/claim-monitor-config"; // 🚨 Claim Monitor: blacklist channel (BARU!)
+import { getBlacklistEnforce } from "@/lib/claim-monitor-config";
 import { buildChannelTokens, findBlacklistMatch } from "@/lib/source-blacklist";
 
 function safeMd(text: string): string {
@@ -58,89 +34,160 @@ export interface MonitorRunResult {
   newVideos: number;
   processed: number;
   errors: number;
+  skippedBusy?: boolean;
 }
 
-/**
- * Satu siklus penuh: klaim monitor yang due → cek video baru → proses tiap
- * video baru lewat pipeline AutoClip, berurutan (biar tidak membebani
- * CPU/FFmpeg kalau banyak channel update bersamaan).
- */
+const globalForMonitor = globalThis as typeof globalThis & {
+  __autoclipChannelMonitorStarted?: boolean;
+  __autoclipChannelMonitorTimer?: ReturnType<typeof setInterval>;
+  __autoclipChannelMonitorRunning?: boolean;
+};
+
+const ACTIVE_STATUSES = [
+  "pending",
+  "processing",
+  "downloading",
+  "transcribing",
+  "analyzing",
+  "clipping",
+  "uploading",
+];
+
+async function cleanupStaleJobs(): Promise<void> {
+  try {
+    let totalCleaned = 0;
+    for (const status of ACTIVE_STATUSES) {
+      const cleaned = await db
+        .update(clipJobs)
+        .set({
+          status: "error",
+          errorMessage: "Server restart sebelum proses klip selesai",
+        })
+        .where(eq(clipJobs.status, status))
+        .returning({ jobId: clipJobs.jobId });
+      totalCleaned += cleaned.length;
+    }
+
+    if (totalCleaned > 0) {
+      console.log(`[channel-monitor] Membersihkan ${totalCleaned} job menggantung akibat restart server.`);
+    }
+  } catch (err) {
+    console.error("[channel-monitor] Gagal membersihkan job menggantung:", err);
+  }
+}
+
+async function hasActiveClipJob(): Promise<boolean> {
+  for (const status of ACTIVE_STATUSES) {
+    const rows = await db
+      .select({ jobId: clipJobs.jobId })
+      .from(clipJobs)
+      .where(eq(clipJobs.status, status))
+      .limit(1);
+    if (rows.length > 0) return true;
+  }
+  return false;
+}
+
 export async function runChannelMonitorOnce(): Promise<MonitorRunResult> {
   if (!isChannelMonitorEnabled()) {
     return { enabled: false, checked: 0, newVideos: 0, processed: 0, errors: 0 };
   }
 
-  const dueMonitors = await claimDueMonitors();
-  let newVideos = 0;
-  let processed = 0;
-  let errors = 0;
+  if (globalForMonitor.__autoclipChannelMonitorRunning) {
+    console.log("[channel-monitor] Siklus sebelumnya masih berjalan, melewati tick ini.");
+    return { enabled: true, checked: 0, newVideos: 0, processed: 0, errors: 0, skippedBusy: true };
+  }
 
-  for (const monitor of dueMonitors) {
-    // 🛠️ Admin Panel (BARU!) — monitor user yang diban / kuotanya habis ditunda
-    // (video baru tidak hilang: akan diproses di siklus berikutnya setelah unban / kuota reset).
-    const access = await checkUserAccess(monitor.telegramUserId);
-    if (!access.allowed) {
-      await markMonitorChecked(
-        monitor.id,
-        undefined,
-        access.reason === "banned" ? "User diblokir admin" : `Kuota habis (${access.used}/${access.limit})`
-      ).catch(() => {});
-      continue;
+  globalForMonitor.__autoclipChannelMonitorRunning = true;
+
+  try {
+    if (await hasActiveClipJob()) {
+      console.log("[channel-monitor] Masih ada job aktif diproses, menunda pengecekan channel.");
+      return { enabled: true, checked: 0, newVideos: 0, processed: 0, errors: 0, skippedBusy: true };
     }
 
-    // 💰 Cost Tracker (BARU!) — batas biaya AI harian tercapai → monitor ditunda
-    // (video baru tidak hilang: diproses di siklus berikutnya setelah budget reset / dinaikkan).
-    const budget = await checkAiBudget({ userId: monitor.telegramUserId });
-    if (!budget.allowed) {
-      await markMonitorChecked(monitor.id, undefined, `AI dijeda: ${budgetBlockedMessage(budget)}`.slice(0, 300)).catch(() => {});
-      continue;
-    }
+    const dueMonitors = await claimDueMonitors();
+    let newVideos = 0;
+    let processed = 0;
+    let errors = 0;
 
-    // 🚨 Claim Monitor (BARU!) — channel sumber yang di-blacklist (sering kena klaim) tidak dipantau lagi.
-    // Matikan: CLAIM_BLACKLIST_ENFORCE=off. Kelola: /blacklist di Telegram.
-    if (monitor.sourceType === "channel" && getBlacklistEnforce() === "block") {
-      const hit = await findBlacklistMatch(
-        monitor.telegramUserId,
-        buildChannelTokens([monitor.externalId, monitor.title])
-      ).catch(() => null);
-      if (hit) {
-        await markMonitorChecked(monitor.id, undefined, `Channel di-blacklist (${hit.label}) — lihat /blacklist`).catch(() => {});
+    for (const monitor of dueMonitors) {
+      const access = await checkUserAccess(monitor.telegramUserId);
+      if (!access.allowed) {
+        await markMonitorChecked(
+          monitor.id,
+          undefined,
+          access.reason === "banned" ? "User diblokir admin" : `Kuota habis (${access.used}/${access.limit})`
+        ).catch(() => {});
         continue;
       }
-    }
 
-    try {
-      const fresh = await findNewVideos(monitor);
-      newVideos += fresh.length;
+      const budget = await checkAiBudget({ userId: monitor.telegramUserId });
+      if (!budget.allowed) {
+        await markMonitorChecked(monitor.id, undefined, `AI dijeda: ${budgetBlockedMessage(budget)}`.slice(0, 300)).catch(() => {});
+        continue;
+      }
 
-      for (const video of fresh) {
-        try {
-          await processMonitoredVideo(monitor, video);
-          processed++;
-        } catch (err) {
-          errors++;
-          console.error(`[channel-monitor] Gagal memproses video ${video.id} (monitor #${monitor.id}):`, err);
+      if (monitor.sourceType === "channel" && getBlacklistEnforce() === "block") {
+        const hit = await findBlacklistMatch(
+          monitor.telegramUserId,
+          buildChannelTokens([monitor.externalId, monitor.title])
+        ).catch(() => null);
+        if (hit) {
+          await markMonitorChecked(monitor.id, undefined, `Channel di-blacklist (${hit.label}) — lihat /blacklist`).catch(() => {});
+          continue;
         }
       }
 
-      if (fresh.length) {
-        await incrementMonitorProcessedCount(monitor.id, fresh.filter((v) => v).length);
-        await markMonitorChecked(monitor.id, fresh[fresh.length - 1]);
-      } else {
-        await markMonitorChecked(monitor.id);
-      }
-    } catch (err) {
-      errors++;
-      const msg = err instanceof Error ? err.message : String(err);
-      console.error(`[channel-monitor] Gagal cek monitor #${monitor.id} (${monitor.title}):`, msg);
-      await markMonitorChecked(monitor.id, undefined, msg).catch(() => {});
-    }
-  }
+      try {
+        const fresh = await findNewVideos(monitor);
+        newVideos += fresh.length;
 
-  return { enabled: true, checked: dueMonitors.length, newVideos, processed, errors };
+        const completedVideos: VideoItem[] = [];
+        let interruptedByBusy = false;
+
+        for (const video of fresh) {
+          if (await hasActiveClipJob()) {
+            console.log(`[channel-monitor] Job lain aktif, menunda video ${video.id} ke siklus berikutnya.`);
+            interruptedByBusy = true;
+            break;
+          }
+
+          try {
+            await processMonitoredVideo(monitor, video);
+            processed++;
+            completedVideos.push(video);
+          } catch (err) {
+            errors++;
+            completedVideos.push(video);
+            console.error(`[channel-monitor] Gagal memproses video ${video.id} (monitor #${monitor.id}):`, err);
+          }
+        }
+
+        if (completedVideos.length) {
+          await incrementMonitorProcessedCount(monitor.id, completedVideos.length);
+          await markMonitorChecked(monitor.id, completedVideos[completedVideos.length - 1]);
+        } else if (!interruptedByBusy) {
+          await markMonitorChecked(monitor.id);
+        }
+
+        if (interruptedByBusy) {
+          break;
+        }
+      } catch (err) {
+        errors++;
+        const msg = err instanceof Error ? err.message : String(err);
+        console.error(`[channel-monitor] Gagal cek monitor #${monitor.id} (${monitor.title}):`, msg);
+        await markMonitorChecked(monitor.id, undefined, msg).catch(() => {});
+      }
+    }
+
+    return { enabled: true, checked: dueMonitors.length, newVideos, processed, errors };
+  } finally {
+    globalForMonitor.__autoclipChannelMonitorRunning = false;
+  }
 }
 
-/** Jalankan pipeline AutoClip penuh untuk satu video baru + kirim notifikasi real-time ke Telegram. */
 async function processMonitoredVideo(monitor: MonitoredChannelRow, video: VideoItem): Promise<void> {
   const jobId = uuidv4();
   await createJobForMonitoredVideo(monitor, video, jobId);
@@ -230,8 +277,6 @@ async function processMonitoredVideo(monitor: MonitoredChannelRow, video: VideoI
   } catch (err) {
     const errMsg = err instanceof Error ? err.message : String(err);
     await tracker.finishError(safeMd(errMsg)).catch(() => {});
-    // 🛡️ Source Guard (BARU!) — video diblokir guard bukan error sistem: tandai
-    // "skipped" (tidak dicoba ulang, tidak dihitung error). Lihat src/lib/source-guard.ts.
     if (isSourceGuardBlockedError(err)) {
       await updateMonitoredVideoStatus(monitor.id, video.id, "skipped", errMsg);
       console.log(`[channel-monitor] Video ${video.id} di-skip Source Guard: ${errMsg}`);
@@ -241,15 +286,6 @@ async function processMonitoredVideo(monitor: MonitoredChannelRow, video: VideoI
     throw err;
   }
 }
-
-// ─── IN-PROCESS BACKGROUND LOOP ──────────────────────────────────────────
-// Dipanggil sekali dari src/instrumentation.ts saat server Next.js boot.
-// Dibuat sebagai singleton (pola sama dgn pool DB di src/db/index.ts) supaya
-// tidak membuat banyak interval saat hot-reload di development.
-const globalForMonitor = globalThis as typeof globalThis & {
-  __autoclipChannelMonitorStarted?: boolean;
-  __autoclipChannelMonitorTimer?: ReturnType<typeof setInterval>;
-};
 
 export function startChannelMonitorWorker(): void {
   if (!isChannelMonitorEnabled()) {
@@ -264,7 +300,7 @@ export function startChannelMonitorWorker(): void {
   const tick = async () => {
     try {
       const result = await runChannelMonitorOnce();
-      if (result.checked > 0 || result.newVideos > 0) {
+      if (!result.skippedBusy && (result.checked > 0 || result.newVideos > 0)) {
         console.log(
           `[channel-monitor] Cek ${result.checked} channel/playlist — ${result.newVideos} video baru, ${result.processed} berhasil diproses, ${result.errors} error.`
         );
@@ -274,8 +310,11 @@ export function startChannelMonitorWorker(): void {
     }
   };
 
-  // Tunda sedikit di awal supaya koneksi DB/bot Telegram siap, lalu ulangi berkala.
-  setTimeout(tick, 15_000);
+  setTimeout(async () => {
+    await cleanupStaleJobs();
+    await tick();
+  }, 15_000);
+
   globalForMonitor.__autoclipChannelMonitorTimer = setInterval(tick, intervalMs);
 
   console.log(`[channel-monitor] Worker aktif — cek channel/playlist setiap ${Math.round(intervalMs / 1000)} detik.`);
