@@ -4,6 +4,7 @@ import { RETITLE_SCOPE, shouldRequestRetitleScope } from "@/lib/auto-title-docto
 import { PRUNE_SCOPE, shouldRequestPruneScope } from "@/lib/auto-prune-config";
 import { AUTO_COMMENT_SCOPE, shouldRequestCommentScope } from "@/lib/auto-comment-config";
 import { CLAIM_SCOPE, shouldRequestClaimScope } from "@/lib/claim-monitor-config"; // 🚨 Claim Monitor (BARU!)
+import { PLAYLIST_SCOPE, shouldRequestPlaylistScope } from "@/lib/seo-config"; // 📚 Auto-Playlist (BARU!)
 
 function getOAuthClient() {
   return new google.auth.OAuth2(
@@ -35,6 +36,9 @@ export function getAuthUrl(userId: string): string {
         // 🚨 Post-Upload Claim Monitor (BARU!) — izin baca status klaim (videos.list) + tombol Hapus/Private
         // (videos.update/delete, scope youtube.force-ssl). Matikan: CLAIM_MONITOR_ENABLED=false / CLAIM_MONITOR_REQUEST_SCOPE=false
         ...(shouldRequestClaimScope() ? [CLAIM_SCOPE] : []),
+        // 📚 Auto-Playlist (BARU!) — izin membuat playlist & menambah video (scope youtube.force-ssl).
+        // Matikan: PLAYLIST_ENABLED=false / PLAYLIST_REQUEST_SCOPE=false
+        ...(shouldRequestPlaylistScope() ? [PLAYLIST_SCOPE] : []),
       ])
     ),
     state: userId,

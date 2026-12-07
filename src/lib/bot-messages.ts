@@ -38,6 +38,11 @@ Halo! Saya bot *@cawikdurung* yang bisa memotong video panjang menjadi klip pend
 /monitor <link> - Pantau channel/playlist ✨ Baru!
 /monitors - Kelola daftar pantauan ✨ Baru!
 /claims - Info Post-Upload Claim Monitor ✨ Baru!
+/boundary - Klip berakhir di akhir kalimat + seamless loop ✨ Baru!
+/smartcut - Hapus jeda hening & filler word ✨ Baru!
+/seo - Kata kunci YouTube autocomplete ✨ Baru!
+/description - Template deskripsi + link Full video ✨ Baru!
+/playlist - Auto-playlist per sumber/niche ✨ Baru!
 
 Kirim link video untuk mulai! 🎬`,
 

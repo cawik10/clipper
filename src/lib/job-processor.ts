@@ -30,6 +30,11 @@ import {
   SourceGuardBlockedError,
   type GuardOutcome,
 } from "@/lib/source-guard";
+// 🎯 Boundary Cerdas + 🔎 SEO Optimizer + 📚 Auto-Playlist (BARU!) — import terpisah.
+// ENV & cara mengubah: src/lib/clip-boundary-config.ts, src/lib/seo-config.ts
+import { snapClipsToSentences } from "@/lib/clip-boundary";
+import { optimizeClipsMetadata } from "@/lib/seo-optimizer";
+import { addClipsToPlaylists } from "@/lib/playlist-manager";
 import fs from "fs";
 
 // `meta.step` memetakan update ke step real-time progress Telegram (lihat
@@ -285,6 +290,24 @@ async function processClipsOnlyInner(
 
     analysisClips = dedupeResult.accepted;
 
+    // === STEP 3c: 🎯 BOUNDARY CERDAS (BARU!) ===
+    // Geser awal/akhir klip ke batas kalimat (timestamp per kata Whisper) supaya klip
+    // tidak berhenti di tengah kata/kalimat. Mati: CLIP_SNAP_TO_SENTENCE=false.
+    // Tidak pernah gagal — tanpa transkrip klip dipakai apa adanya.
+    try {
+      const snap = snapClipsToSentences(analysisClips, transcript, downloadResult.duration);
+      analysisClips = snap.clips;
+      if (snap.report.snapped > 0) {
+        await update(
+          "analyzing",
+          `🎯 Boundary cerdas: ${snap.report.snapped}/${snap.report.total} klip dirapikan ke batas kalimat.`,
+          { step: "analyzing", percent: 100 }
+        );
+      }
+    } catch (err) {
+      console.error("[clip-boundary] Snap dilewati:", err);
+    }
+
     // === STEP 4: CLIP + ZOOM + WATERMARK + INTRO/OUTRO + THUMBNAIL ===
     await db
       .update(clipJobs)
@@ -317,6 +340,30 @@ async function processClipsOnlyInner(
 
     const successfulClips = processedClips.filter((c) => c.filePath);
     if (!successfulClips.length) throw new Error("Semua klip gagal diproses");
+
+    // === STEP 4a: 🔎 SEO OPTIMIZER + TEMPLATE DESKRIPSI (BARU!) ===
+    // Kata kunci YouTube autocomplete → judul/hashtag/tags, lalu deskripsi dirender dari
+    // template user (/description) + link "Full video". Dilakukan SEBELUM klip dikirim ke
+    // Telegram/dijadwalkan, jadi judul final langsung terlihat. Mati: SEO_ENABLED=false /
+    // DESCRIPTION_TEMPLATE_ENABLED=false. Tidak pernah melempar error.
+    try {
+      const seo = await optimizeClipsMetadata(successfulClips, {
+        userId: job.telegramUserId,
+        sourceUrl: job.sourceUrl,
+        sourceTitle: downloadResult.title,
+        language: settings.language,
+        nichePrompt: settings.nichePrompt,
+      });
+      if (seo.titlesChanged > 0 || seo.templateApplied) {
+        await update(
+          "clipping",
+          `🔎 SEO: ${seo.titlesChanged} judul diperkuat kata kunci${seo.templateApplied ? ", deskripsi dari template" : ""}.`,
+          { step: "clipping", percent: 100 }
+        );
+      }
+    } catch (err) {
+      console.error("[seo] Optimasi dilewati:", err);
+    }
 
     // 🛡️ Catat jumlah klip untuk penghitung batas harian Source Guard.
     await recordGuardClips(jobId, successfulClips.length);
@@ -493,6 +540,35 @@ export async function publishJobClips(
         }
         return clip;
       });
+
+      // === STEP 5-playlist: 📚 AUTO-PLAYLIST (BARU!) ===
+      // Masukkan klip yang baru terupload ke playlist per video sumber / per niche (dibuat
+      // otomatis). Mati: PLAYLIST_ENABLED=false. Gagal → upload tetap sukses.
+      try {
+        const pl = await addClipsToPlaylists({
+          userId: job.telegramUserId,
+          accessToken,
+          refreshToken,
+          scope: tokenRow.scope,
+          uploadPrivacy: settings.defaultPrivacy || "private",
+          clips: finalClips,
+          sourceUrl: job.sourceUrl,
+          sourceTitle: job.videoTitle,
+          nichePrompt: settings.nichePrompt,
+          onProgress: async (message) => {
+            await update("uploading", message, { step: "uploading_youtube", percent: 100 });
+          },
+        });
+        finalClips = pl.clips;
+        if (pl.summary.added > 0) {
+          await update("uploading", `📚 ${pl.summary.added} klip masuk playlist YouTube`, {
+            step: "uploading_youtube",
+            percent: 100,
+          });
+        }
+      } catch (err) {
+        console.error("[playlist] Auto-Playlist dilewati:", err);
+      }
 
       // === STEP 5a: 💬 AUTO-FIRST COMMENT (BARU!) ===
       // Posting komentar pancingan hasil AI ke video yang baru terupload

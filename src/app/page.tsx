@@ -57,6 +57,9 @@ import AutoCommentSection from "@/components/AutoCommentSection"; // 💬 Auto-F
 import SourceGuardSection from "@/components/SourceGuardSection"; // 🛡️ Source Credit & Copyright Guard (BARU!)
 import ClaimMonitorSection from "@/components/ClaimMonitorSection"; // 🚨 Post-Upload Claim Monitor (BARU!)
 import CostTrackerSection from "@/components/CostTrackerSection"; // 💰 Cost Tracker (BARU!)
+import ClipBoundarySection from "@/components/ClipBoundarySection"; // 🎯 Boundary Cerdas + Loop Ending (BARU!)
+import SmartCutSection from "@/components/SmartCutSection"; // ✂️ Smart Cut: hapus jeda & filler (BARU!)
+import SeoPlaylistSection from "@/components/SeoPlaylistSection"; // 🔎 SEO Optimizer + 📚 Auto-Playlist + 📝 template deskripsi (BARU!)
 // 📡 Auto-Monitor Channel/Playlist (BARU!) — import terpisah, tidak mengubah import di atas.
 import { getChannelMonitorStats } from "@/lib/channel-monitor";
 import {
@@ -1279,6 +1282,15 @@ export default async function HomePage() {
 
         {/* 💰 COST TRACKER (FITUR BARU!) — biaya OpenAI/Gemini/Whisper per job & user + batas harian, lihat src/components/CostTrackerSection.tsx */}
         <CostTrackerSection />
+
+        {/* 🎯 BOUNDARY CERDAS + LOOP ENDING (FITUR BARU!) — lihat src/components/ClipBoundarySection.tsx */}
+        <ClipBoundarySection />
+
+        {/* ✂️ SMART CUT — HAPUS JEDA & FILLER WORD (FITUR BARU!) — lihat src/components/SmartCutSection.tsx */}
+        <SmartCutSection />
+
+        {/* 🔎 SEO OPTIMIZER + 📚 AUTO-PLAYLIST + 📝 TEMPLATE DESKRIPSI (FITUR BARU!) — lihat src/components/SeoPlaylistSection.tsx */}
+        <SeoPlaylistSection />
 
         {/* ══════════════════════════════════════════════════════════
             PIPELINE FLOW

@@ -7,6 +7,7 @@ import {
   serial,
   boolean,
   doublePrecision,
+  primaryKey,
 } from "drizzle-orm/pg-core";
 
 export const clipJobs = pgTable("clip_jobs", {
@@ -509,6 +510,9 @@ export interface ClipResult {
   youtubeUrl?: string;
   driveFileId?: string;
   driveUrl?: string;
+  // 📚 Auto-Playlist (BARU!) — id playlist YouTube tempat klip dimasukkan. Opsional & disimpan
+  // di jsonb `clips` (tanpa migrasi). Lihat src/lib/playlist-manager.ts.
+  playlistIds?: string[];
 }
 
 // =====================================================================
@@ -589,3 +593,31 @@ export const aiCostLog = pgTable("ai_cost_log", {
 });
 
 export type AiCostLogRow = typeof aiCostLog.$inferSelect;
+
+
+// =====================================================================
+// 🔎 SEO OPTIMIZER / AUTO-PLAYLIST / TEMPLATE DESKRIPSI (BARU!)
+// =====================================================================
+// Tabel tambahan — TIDAK mengubah tabel/kolom yang sudah ada. Keduanya dibuat otomatis
+// saat runtime (CREATE TABLE IF NOT EXISTS di src/lib/description-template.ts &
+// src/lib/playlist-manager.ts), jadi di Railway tidak wajib `drizzle-kit push`.
+
+// Template deskripsi per akun Telegram (atur lewat /description).
+export const userDescriptionTemplates = pgTable("user_description_templates", {
+  telegramUserId: text("telegram_user_id").primaryKey(),
+  template: text("template").notNull(),
+  updatedAt: timestamp("updated_at").defaultNow().notNull(),
+});
+
+// Cache playlist YouTube yang dibuat otomatis (per user + per video sumber / niche).
+export const clipPlaylists = pgTable(
+  "clip_playlists",
+  {
+    telegramUserId: text("telegram_user_id").notNull(),
+    playlistKey: text("playlist_key").notNull(),
+    playlistId: text("playlist_id").notNull(),
+    title: text("title").notNull(),
+    createdAt: timestamp("created_at").defaultNow().notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.telegramUserId, t.playlistKey] })]
+);

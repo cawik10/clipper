@@ -9,6 +9,7 @@ import fs from "fs";
 import path from "path";
 import {
   getAspectRatioMode,
+  getIntroOutroConfig,
   buildFFmpegFilterArgs,
   TARGET_WIDTH,
   TARGET_HEIGHT,
@@ -32,6 +33,11 @@ import { applyHookOverlay } from "@/lib/hook-overlay"; // 🪝 AI Hook Overlay (
 import { applySplitScreen, applyTransformOverlays } from "@/lib/transform-format";
 import { checkAiBudget, recordAiUsage, getAudioSeconds } from "@/lib/cost-tracker"; // 💰 Cost Tracker (BARU!)
 import { getGroqWhisperModel } from "@/lib/ai-provider";
+// ✂️ Smart Cut + 🎯 Loop Ending (BARU!) — import terpisah, tidak mengubah import di atas.
+// Lihat src/lib/smartcut-config.ts & src/lib/clip-boundary-config.ts untuk ENV-nya.
+import { applySmartCut, getRealClipWords } from "@/lib/smartcut";
+import { getSmartCutWhisperPrompt, needsWordTimestamps } from "@/lib/smartcut-config";
+import { applyLoopEnding } from "@/lib/clip-boundary";
 
 const execAsync = promisify(exec);
 
@@ -192,7 +198,9 @@ async function transcribeWithOpenAI(
   language: string,
   apiKey: string
 ): Promise<TranscriptSegmentWithWords[]> {
-  const wantWords = getSubtitleConfig().enabled;
+  // 💬 Subtitle + ✂️ Smart Cut + 🎯 Snap Kalimat (BARU!) — semuanya butuh timestamp per kata.
+  const wantWords = needsWordTimestamps(getSubtitleConfig().enabled);
+  const whisperPrompt = getSmartCutWhisperPrompt(language);
   const OpenAI = (await import("openai")).default;
   const client = new OpenAI({ apiKey });
   const audioBuffer = fs.readFileSync(audioPath);
@@ -204,6 +212,8 @@ async function transcribeWithOpenAI(
     language: language === "id" ? "id" : language,
     response_format: "verbose_json",
     timestamp_granularities: wantWords ? ["segment", "word"] : ["segment"],
+    // ✂️ Smart Cut (BARU!) — pancing Whisper agar filler ("eee/hmm/anu") ikut tertulis
+    ...(whisperPrompt ? { prompt: whisperPrompt } : {}),
   });
   const data = response as unknown as {
     segments?: { start: number; end: number; text: string }[];
@@ -225,7 +235,9 @@ async function transcribeWithGroq(
   language: string,
   apiKey: string
 ): Promise<TranscriptSegmentWithWords[]> {
-  const wantWords = getSubtitleConfig().enabled;
+  // 💬 Subtitle + ✂️ Smart Cut + 🎯 Snap Kalimat (BARU!) — semuanya butuh timestamp per kata.
+  const wantWords = needsWordTimestamps(getSubtitleConfig().enabled);
+  const whisperPrompt = getSmartCutWhisperPrompt(language);
   const FormData = (await import("form-data")).default;
   const axios = (await import("axios")).default;
   const form = new FormData();
@@ -234,6 +246,7 @@ async function transcribeWithGroq(
   form.append("model", groqWhisperModel);
   form.append("language", language);
   form.append("response_format", "verbose_json");
+  if (whisperPrompt) form.append("prompt", whisperPrompt); // ✂️ Smart Cut (BARU!)
   if (wantWords) {
     form.append("timestamp_granularities[]", "segment");
     form.append("timestamp_granularities[]", "word");
@@ -296,16 +309,45 @@ export async function processClips(
 
 async function processSingleClip(
   videoPath: string,
-  clip: Omit<ClipResult, "filePath" | "thumbnailPath" | "youtubeVideoId" | "youtubeUrl">,
+  clipInput: Omit<ClipResult, "filePath" | "thumbnailPath" | "youtubeVideoId" | "youtubeUrl">,
   mode: ReturnType<typeof getAspectRatioMode>,
   jobId: string,
   clipIndex: number,
   transcript?: TranscriptSegmentWithWords[]
 ): Promise<ClipResult> {
+  let clip = clipInput; // ✂️ Smart Cut dapat memperbarui `duration` setelah pemotongan jeda/filler
   // Step 1: Cut + convert to 9:16
   const cutPath = path.join(TMP_DIR, `clip_cut_${jobId}_${clipIndex}.mp4`);
   await cutAndConvertClip(videoPath, clip.startTime, clip.endTime, cutPath, mode);
   console.log(`[clip] ✅ Step 1/4 Cut selesai: klip ${clipIndex}`);
+
+  // Step 1b: ✂️ Smart Cut (BARU!) — buang jeda hening & filler word dari klip yang baru dipotong,
+  // lalu remap timestamp subtitle. Mati/gagal/tanpa kata → klip apa adanya. Hasilnya menimpa
+  // cutPath supaya semua langkah sesudahnya tidak perlu diubah. Lihat src/lib/smartcut-config.ts.
+  let smartWords: TranscriptWord[] | undefined;
+  {
+    const smartPath = path.join(TMP_DIR, `clip_smart_${jobId}_${clipIndex}.mp4`);
+    const smart = await applySmartCut(
+      cutPath,
+      smartPath,
+      getRealClipWords(transcript, clip.startTime, clip.endTime)
+    );
+    if (smart.applied) {
+      try {
+        fs.renameSync(smartPath, cutPath);
+      } catch {
+        fs.copyFileSync(smartPath, cutPath);
+        try { fs.unlinkSync(smartPath); } catch { /* ignore */ }
+      }
+      smartWords = smart.words;
+      clip = { ...clip, duration: Math.round(smart.newDuration ?? clip.duration) };
+      console.log(
+        `[clip] ✅ Smart Cut: -${(smart.savedS ?? 0).toFixed(1)}s (${smart.silenceCuts} jeda, ${smart.fillerCuts} filler): klip ${clipIndex}`
+      );
+    } else if (smart.reason && smart.reason !== "SMARTCUT_ENABLED=false") {
+      console.log(`[clip] ⏭ Smart Cut skipped (${smart.reason})`);
+    }
+  }
 
   // Step 2: Zoom effect
   const zoomPath = path.join(TMP_DIR, `clip_zoom_${jobId}_${clipIndex}.mp4`);
@@ -336,7 +378,8 @@ async function processSingleClip(
   const subResult = await applySubtitles(
     afterZoomRaw,
     subPath,
-    getClipWords(transcript, clip.startTime, clip.endTime)
+    // ✂️ Smart Cut → pakai kata yang sudah di-remap timestamp-nya; kalau tidak aktif, perilaku lama.
+    smartWords ?? getClipWords(transcript, clip.startTime, clip.endTime)
   );
   if (subResult.applied) {
     console.log(`[clip] ✅ Subtitle (${subResult.wordCount} kata): klip ${clipIndex}`);
@@ -369,7 +412,24 @@ async function processSingleClip(
   } else if (tfResult.reason !== "frame/commentary tidak aktif") {
     console.log(`[clip] ⏭ Format transformatif skipped (${tfResult.reason})`);
   }
-  const afterZoom = tfResult.applied ? tfPath : afterHook;
+  const afterTf = tfResult.applied ? tfPath : afterHook;
+
+  // Step 2e: 🎯 Seamless Loop Ending (BARU!) — detik terakhir di-crossfade ke frame pertama (hook
+  // awal) supaya replay Shorts terasa menyambung. Dilewati kalau intro/outro aktif (loop tidak
+  // relevan). Mati/gagal → klip apa adanya. Lihat src/lib/clip-boundary-config.ts.
+  const loopPath = path.join(TMP_DIR, `clip_loop_${jobId}_${clipIndex}.mp4`);
+  const ioCfg = getIntroOutroConfig();
+  const loopResult =
+    ioCfg.introEnabled || ioCfg.outroEnabled
+      ? { applied: false, outputPath: afterTf, reason: "intro/outro aktif" }
+      : await applyLoopEnding(afterTf, loopPath);
+  if (loopResult.applied) {
+    console.log(`[clip] ✅ Loop ending (${loopResult.reason}): klip ${clipIndex}`);
+    try { if (afterTf !== cutPath) fs.unlinkSync(afterTf); } catch { /* ignore */ }
+  } else if (loopResult.reason && loopResult.reason !== "CLIP_LOOP_ENDING=false") {
+    console.log(`[clip] ⏭ Loop ending skipped (${loopResult.reason})`);
+  }
+  const afterZoom = loopResult.applied ? loopPath : afterTf;
 
   // Step 3: Watermark
   const wmPath = path.join(TMP_DIR, `clip_wm_${jobId}_${clipIndex}.mp4`);

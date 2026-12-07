@@ -266,6 +266,66 @@ Mengubah tampilan: edit `COMMENTARY_STYLE_PRESETS` (teks arahan AI, judul kartu,
 
 ---
 
+## 🎯 Boundary Cerdas, ✂️ Smart Cut, 🔎 SEO & 📚 Auto-Playlist
+
+Semua fitur ini **berbasis ENV** (Railway → Variables) — ubah nilainya lalu redeploy, tanpa mengubah kode.
+Info status juga tersedia di dashboard web dan lewat perintah Telegram.
+
+### 1. Boundary Cerdas + Loop Ending (`/boundary`)
+| ENV | Default | Fungsi |
+|---|---|---|
+| `CLIP_SNAP_TO_SENTENCE` | `true` | Klip selalu berakhir di akhir kalimat (tidak terpotong tengah kata) |
+| `CLIP_LOOP_ENDING` | `false` | Seamless loop: detik terakhir di-crossfade ke frame pertama (hook awal) |
+| `CLIP_SNAP_START_TO_SENTENCE` | `true` | Awal klip juga dirapikan ke awal kalimat |
+| `CLIP_SNAP_MAX_EXTEND_S` / `CLIP_SNAP_MAX_SHRINK_S` | `4` / `5` | Seberapa jauh batas klip boleh digeser |
+| `CLIP_SNAP_END_PAD_MS` / `CLIP_SNAP_START_PAD_MS` | `180` / `120` | Napas setelah kata terakhir / sebelum kata pertama |
+| `CLIP_LOOP_FADE_MS` | `500` | Lama crossfade loop |
+
+Snap memakai timestamp per kata Whisper (otomatis diminta). Seamless loop dilewati kalau intro/outro aktif.
+
+### 2. Smart Cut — hapus jeda & filler (`/smartcut`)
+| ENV | Default | Fungsi |
+|---|---|---|
+| `SMARTCUT_ENABLED` | `true` | Nyalakan/matikan |
+| `SMARTCUT_MAX_SILENCE_MS` | `400` | Jeda hening lebih lama dari ini dipotong |
+| `SMARTCUT_REMOVE_FILLERS` | `true` | Buang filler ("eee", "anu", "hmm", "ya kan", …) |
+| `SMARTCUT_FILLERS` | _(bawaan)_ | Daftar filler sendiri, pisah koma |
+| `SMARTCUT_PAD_MS` | `110` | Sisa napas di tiap sisi potongan |
+| `SMARTCUT_MAX_CUT_RATIO` | `0.35` | Maks. porsi klip yang boleh dibuang |
+
+Subtitle otomatis di-remap timestamp-nya setelah pemotongan. Whisper kadang tidak menulis filler, jadi bot
+menambahkan prompt kecil ke Whisper (`SMARTCUT_WHISPER_PROMPT=off` untuk mematikan).
+
+### 3. SEO Optimizer, Auto-Playlist & Template Deskripsi (`/seo`, `/playlist`, `/description`)
+| ENV | Default | Fungsi |
+|---|---|---|
+| `SEO_ENABLED` | `true` | Kata kunci YouTube autocomplete → judul, hashtag, tags |
+| `SEO_TITLE_MODE` | `append` | `append` (tambah kata kunci di akhir judul) / `off` |
+| `SEO_MAX_HASHTAGS` | `5` | Jumlah hashtag per klip |
+| `SEO_BASE_HASHTAGS` | `shorts` | Hashtag wajib |
+| `DESCRIPTION_TEMPLATE_ENABLED` | `true` | Pakai template deskripsi |
+| `DESCRIPTION_DEFAULT_TEMPLATE` | `{description}\n\n{full_video}\n\n{hashtags}` | Template untuk user yang belum set `/description` |
+| `SEO_FULL_VIDEO_LINK` / `SEO_FULL_VIDEO_TIMESTAMP` | `true` / `true` | Link "Full video" dari URL sumber (YouTube: `&t=` ke menit klip) |
+| `PLAYLIST_ENABLED` | `true` | Klip otomatis masuk playlist setelah upload |
+| `PLAYLIST_MODE` | `source` | `source` (per video sumber) / `niche` / `both` |
+| `PLAYLIST_SOURCE_TEMPLATE` / `PLAYLIST_NICHE_TEMPLATE` | `Clips: {source_title}` / `{niche} Shorts` | Nama playlist |
+
+**Template deskripsi per user** — kirim di Telegram:
+```
+/description {description}
+
+{full_video}
+
+{hashtags}
+```
+Placeholder: `{description}` `{title}` `{hashtags}` `{keywords}` `{full_video}` `{source_url}` `{source_title}` `{niche}` `{hook}`.
+`/description preview` untuk contoh hasil, `/description reset` untuk kembali ke default.
+
+> ⚠️ **Auto-Playlist butuh izin YouTube tambahan** (`youtube.force-ssl`). User yang sudah `/connect` sebelum fitur
+> ini harus `/disconnect` lalu `/connect` sekali lagi. Tanpa izin, playlist dilewati — upload tetap berjalan.
+>
+> Tabel baru (`user_description_templates`, `clip_playlists`) dibuat otomatis saat runtime — tidak perlu `drizzle-kit push`.
+
 ## 📱 Cara Penggunaan
 
 1. Buka bot Telegram milik Anda

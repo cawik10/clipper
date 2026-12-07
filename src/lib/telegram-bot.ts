@@ -51,6 +51,8 @@ import { registerAutoPruneCommands } from "@/lib/auto-prune-telegram"; // ✂️
 import { registerSourceGuardCommands, SOURCE_GUARD_HELP } from "@/lib/source-guard-telegram";
 import { registerClaimMonitorCommands, CLAIM_MONITOR_HELP } from "@/lib/claim-monitor-telegram"; // 🚨 Post-Upload Claim Monitor (BARU!)
 import { registerCostCommands, guardAiBudget, COST_HELP } from "@/lib/cost-telegram"; // 💰 Cost Tracker (BARU!)
+// 🎯 Boundary/Loop + ✂️ Smart Cut + 🔎 SEO + 📚 Playlist + 📝 /description (BARU!) — lihat src/lib/clip-features-telegram.ts
+import { registerClipFeatureCommands, CLIP_FEATURES_HELP } from "@/lib/clip-features-telegram";
 import { NICHE_PRESETS, getNichePromptLabel, getDefaultNichePrompt } from "@/lib/niche-prompt";
 import {
   getDuplicateFilterConfig,
@@ -138,7 +140,7 @@ bot.command("start", async (ctx) => {
 });
 
 bot.command("help", async (ctx) => {
-  await ctx.reply(messages.help + DRIVE_HELP + MONITOR_HELP + AUTOCOMMENT_HELP + SOURCE_GUARD_HELP + CLAIM_MONITOR_HELP + COST_HELP, { parse_mode: "Markdown" });
+  await ctx.reply(messages.help + DRIVE_HELP + MONITOR_HELP + AUTOCOMMENT_HELP + SOURCE_GUARD_HELP + CLAIM_MONITOR_HELP + COST_HELP + CLIP_FEATURES_HELP, { parse_mode: "Markdown" });
 });
 
 bot.command("connect", async (ctx) => {
@@ -414,6 +416,7 @@ registerAutoPruneCommands(bot); // ✂️ /prune + tombol Sembunyikan/Hapus/Pert
 registerSourceGuardCommands(bot); // 🛡️ /sourceguard & /whitelist (BARU!)
 registerClaimMonitorCommands(bot); // 🚨 /claims & /blacklist + tombol Hapus/Private/Abaikan (BARU!)
 registerCostCommands(bot); // 💰 /cost — biaya AI per job & per user + batas harian (BARU!)
+registerClipFeatureCommands(bot); // 🎯 /boundary /loop · ✂️ /smartcut · 🔎 /seo · 📚 /playlist · 📝 /description (BARU!)
 registerAdminCommands(bot); // 🛠️ /admin & /broadcast — khusus ADMIN_TELEGRAM_IDS (BARU!)
 
 // 🧹 Duplicate/Repetitive Clip Filter (BARU!) — info read-only, konfigurasi
